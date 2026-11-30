@@ -58,6 +58,7 @@ struct Drag {
 struct State {
     keys: keybinds::Editor,
     pending: VecDeque<Job>,
+    result_pickup: Option<(MenuRef, ItemStack)>,
     drag: Option<Drag>,
     recipes: Recipes,
     recipe_save_error_until: u64,
@@ -222,6 +223,32 @@ fn position_pull(host: &dyn ClientHost, menu: MenuRef, index: usize, up: bool) -
 }
 
 impl State {
+    fn vanilla_crafting_pickup(
+        &mut self, host: &dyn ClientHost, menu: MenuRef, e: &mod_api::ScreenMouseButtonPressedPreEvent<'_>,
+    ) -> Flow {
+        // Shift uses QuickMove. Only a plain right pickup with an empty cursor
+        // reaches Horizon's stack-split check on its virtual result slot (200).
+        if e.button != 1 || e.modifiers & 1 != 0
+            || !matches!(e.screen.menu, None | Some("minecraft:crafting"))
+        {
+            return Flow::Continue;
+        }
+        // Both vanilla crafting menus expose the result at menu index zero.
+        let Some([x, y, w, h]) = menu.slot_boxes(host).and_then(|boxes| boxes.first().copied().flatten()) else {
+            return Flow::Continue;
+        };
+        // Horizon includes a one-pixel border around the SDK's item rectangle.
+        let hover_box = [x - 1.0, y - 1.0, w + 2.0, h + 2.0];
+        if !contains(hover_box, e.screen.mouse) || menu.carried(host) != Some(None) {
+            return Flow::Continue;
+        }
+        if let Some(result) = menu.slot(host, 0).flatten() {
+            // Either button takes one complete recipe result. Left bypasses split detection.
+            self.result_pickup = Some((menu, result));
+        }
+        Flow::Cancel
+    }
+
     fn clear_gameplay(&mut self) {
         self.pending.clear();
         self.drag = None;
@@ -639,6 +666,7 @@ impl Hooks for Scroller {
 
     fn screen_mouse_button_pressed_pre(&self, host: &dyn ClientHost, e: &mut mod_api::ScreenMouseButtonPressedPreEvent<'_>) -> Flow {
         let mut state = self.0.lock().unwrap();
+        state.result_pickup = None;
         if (state.paused_config && e.screen.id == "paused") || host.mod_screen() == Some(ID) {
             if e.button == 0 && state.keys.click(host, e.screen.mouse) {
                 if state.paused_config {
@@ -650,10 +678,12 @@ impl Hooks for Scroller {
             }
             return Flow::Cancel;
         }
-        if e.screen.id != "inventory" || !shortcuts_enabled(host) { return Flow::Continue; }
-        state.keys.load(host);
-        if state.disabled || !state.open(host, e.screen) { return Flow::Continue; }
+        if e.screen.id != "inventory" { return Flow::Continue; }
         let Some(menu) = active_menu(host) else { return Flow::Continue };
+        if !shortcuts_enabled(host) || state.disabled || !state.open(host, e.screen) {
+            return state.vanilla_crafting_pickup(host, menu, e);
+        }
+        state.keys.load(host);
         let index = hit(host, menu, e.screen.mouse);
         let Some(cursor) = menu.carried(host) else { return Flow::Continue };
         if e.screen.menu == Some("minecraft:merchant") {
@@ -703,6 +733,7 @@ impl Hooks for Scroller {
                 return state.craft(menu, grid, recipe, limit, drop);
             }
         }
+        if matches!(state.vanilla_crafting_pickup(host, menu, e), Flow::Cancel) { return Flow::Cancel; }
         if let Some(cursor) = cursor {
             if e.button != 0 || !state.keys.held(host, "stack") { return Flow::Continue; }
             let Some(kinds) = menu.slot_kinds(host) else { return Flow::Continue };
@@ -773,6 +804,7 @@ impl Hooks for Scroller {
 
     fn screen_closing(&self, _: &dyn ClientHost, _: &mut mod_api::ScreenClosingEvent<'_>) {
         let mut state = self.0.lock().unwrap();
+        state.result_pickup = None;
         state.keys.close();
         state.close_config = false;
         state.paused_config = false;
@@ -932,6 +964,13 @@ impl Hooks for Scroller {
         if std::mem::take(&mut state.close_config) {
             drop(state);
             host.mod_screen_close(ID);
+            return;
+        }
+        if let Some((menu, result)) = state.result_pickup.take()
+            && active_menu(host) == Some(menu) && menu.slot_boxes(host).is_some()
+            && menu.carried(host) == Some(None) && menu.slot(host, 0) == Some(Some(result))
+        {
+            menu.click(host, &[pickup(0)]);
             return;
         }
         if !shortcuts_enabled(host) {
