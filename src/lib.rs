@@ -12,7 +12,7 @@ use std::{
 };
 
 use mod_api::{
-    ClientHost, ClientTickPostEvent, Flow, Hooks, ItemStack, KeyConflictContext, KeyRegistration,
+    ClientHost, ClientTickPostEvent, Flow, Hooks, ItemResource, ItemStack, KeyConflictContext, KeyRegistration,
     MenuClick, MenuRef, MenuSlotKind, MouseButton, Registrar, RegistrationContext,
     ScreenMouseScrolledPreEvent, ScreenView, SettingSpec, Tag,
 };
@@ -384,6 +384,21 @@ fn furnace_stack_push(menu_id: &str, index: usize, pull: bool, mode: Mode) -> bo
         && (3..39).contains(&index) && !pull && mode == Mode::Stack
 }
 
+fn inventory_stack_push(menu_id: &str, index: usize, pull: bool, mode: Mode) -> bool {
+    menu_id == "inventory" && (9..45).contains(&index) && !pull && mode == Mode::Stack
+}
+
+fn empty_armor_slot(host: &dyn ClientHost, menu: MenuRef, stack: &ItemStack) -> bool {
+    let slot = match ItemResource::of(stack).equippable_slot(host).as_deref() {
+        Some("head") => 5,
+        Some("chest") => 6,
+        Some("legs") => 7,
+        Some("feet") => 8,
+        _ => return false,
+    };
+    menu.slot(host, slot) == Some(None)
+}
+
 fn transfer_clicks(
     host: &dyn ClientHost, menu: MenuRef, index: usize, pull: bool, mode: Mode, anchor: &Option<ItemStack>,
     blocked: Option<&HashSet<usize>>,
@@ -438,6 +453,16 @@ impl Job {
         match &mut self.action {
             Action::Clicks { .. } => unreachable!(),
             Action::Transfer { slot, pull, mode, anchor } => {
+                if inventory_stack_push(id, *slot, *pull, *mode)
+                    && rules.blocked(id).is_none_or(|slots| slots.iter().all(|i| !(5..46).contains(i)))
+                    && anchor.as_ref().is_some_and(|stack| empty_armor_slot(host, menu, stack))
+                {
+                    // Let the native inventory apply its armor placement rules.
+                    if menu.slot(host, *slot).flatten().map(normalized) == *anchor {
+                        menu.click(host, &[MenuClick::QuickMove { slot: *slot }]);
+                    }
+                    return false;
+                }
                 if furnace_stack_push(id, *slot, *pull, *mode) {
                     // QuickMove uses this furnace's cooking recipes and fuel registry.
                     // Its fallback can also move between the hotbar and main inventory.
@@ -1004,8 +1029,22 @@ impl Hooks for Scroller {
 }
 
 #[cfg(test)]
-mod furnace_tests {
+mod stack_push_tests {
     use super::*;
+
+    #[test]
+    fn personal_inventory_whole_stack_push_uses_native_equip_routing() {
+        for slot in 9..45 {
+            assert!(inventory_stack_push("inventory", slot, false, Mode::Stack));
+        }
+        for slot in [0, 4, 5, 8, 45] {
+            assert!(!inventory_stack_push("inventory", slot, false, Mode::Stack));
+        }
+        assert!(!inventory_stack_push("inventory", 9, true, Mode::Stack));
+        assert!(!inventory_stack_push("inventory", 9, false, Mode::One));
+        assert!(!inventory_stack_push("inventory", 9, false, Mode::LeaveOne));
+        assert!(!inventory_stack_push("minecraft:crafting", 9, false, Mode::Stack));
+    }
 
     #[test]
     fn whole_stack_push_uses_furnace_quick_move_from_inventory_and_hotbar() {
